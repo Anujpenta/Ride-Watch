@@ -10,6 +10,7 @@ from lstm_model import train_model, predict_anomalies
 from redis_client import publish_location
 from ride_matching import sync_drivers_from_locations, find_nearest_idle_driver, haversine_distance
 from fare_estimator import get_route_info, calculate_fare
+from demand_forecasting import predict_demand, get_highest_demand_zone, train_demand_model
 
 app = FastAPI()
 
@@ -43,6 +44,7 @@ model_inference_time = Histogram(
 )
 
 init_db()
+train_demand_model()
 
 class LocationUpdate(BaseModel):
     driver_id: str
@@ -370,3 +372,172 @@ def arrive_at_destination(trip_id: int, db: Session = Depends(get_db)):
         return {"status": "completed"}
 
     return {"status": "no_action"}
+
+
+# ─── INNOVATION 1: DEMAND FORECAST + DRIVER POSITIONING ───
+
+@app.get("/demand")
+def get_demand_forecast(hour: int = None, day: int = None):
+    from datetime import datetime
+    now = datetime.now()
+    if hour is None:
+        hour = now.hour
+    if day is None:
+        day = now.weekday()
+    predictions = predict_demand(hour, day)
+    return {
+        "hour": hour,
+        "day_of_week": day,
+        "forecast": predictions
+    }
+
+@app.get("/driver/suggestion/{driver_id}")
+def get_driver_suggestion(driver_id: str, db: Session = Depends(get_db)):
+    """Tell an idle driver where to move based on demand forecast."""
+    from datetime import datetime
+    driver = db.query(Driver).filter(Driver.driver_id == driver_id).first()
+    if not driver:
+        return {"status": "driver_not_found"}
+    if driver.status != "idle":
+        return {"status": "driver_busy", "current_status": driver.status}
+
+    now = datetime.now()
+    best_zone = get_highest_demand_zone(now.hour, now.weekday())
+
+    if not best_zone:
+        return {"status": "no_suggestion"}
+
+    return {
+        "status": "suggestion_available",
+        "driver_id": driver_id,
+        "move_to_zone": best_zone["zone"],
+        "zone_lat": best_zone["lat"],
+        "zone_lng": best_zone["lng"],
+        "predicted_demand": best_zone["predicted_demand"],
+        "demand_level": best_zone["level"],
+        "reason": f"High ride demand predicted in {best_zone['zone']} right now"
+    }
+
+
+# ─── INNOVATION 2: LIVE TRIP SAFETY SCORE ───
+
+@app.get("/trip/safety/{trip_id}")
+def get_trip_safety(trip_id: int, db: Session = Depends(get_db)):
+    """Live safety score during a trip based on recent driver behavior."""
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        return {"status": "not_found"}
+
+    if trip.status not in ["in_progress", "matched"]:
+        return {"status": "trip_not_active", "trip_status": trip.status}
+
+    records = db.query(LocationRecord).filter(
+        LocationRecord.driver_id == trip.driver_id
+    ).order_by(LocationRecord.id.desc()).limit(10).all()
+
+    if len(records) < 2:
+        return {"status": "ok", "safety_score": 100, "flags": [], "label": "SAFE", "color": "#4ade80"}
+
+    locations = [
+        {
+            "id": r.id,
+            "driver_id": r.driver_id,
+            "latitude": r.latitude,
+            "longitude": r.longitude,
+            "speed": r.speed,
+            "timestamp": r.timestamp
+        }
+        for r in reversed(records)
+    ]
+
+    anomalies = detect_anomalies(locations)
+
+    score = 100
+    deductions = []
+    for anomaly in anomalies:
+        for flag in anomaly["anomalies"]:
+            if flag["type"] == "speed_spike":
+                score -= 20
+                deductions.append("⚡ Speed spike detected")
+            elif flag["type"] == "erratic_speed":
+                score -= 15
+                deductions.append("⚠️ Erratic driving detected")
+            elif flag["type"] == "gps_jump":
+                score -= 10
+                deductions.append("📍 GPS anomaly detected")
+
+    score = max(0, score)
+
+    if score >= 80:
+        label = "SAFE"
+        color = "#4ade80"
+    elif score >= 50:
+        label = "CAUTION"
+        color = "#f97316"
+    else:
+        label = "UNSAFE"
+        color = "#e94560"
+
+    return {
+        "status": "ok",
+        "trip_id": trip_id,
+        "driver_id": trip.driver_id,
+        "safety_score": score,
+        "label": label,
+        "color": color,
+        "flags": list(set(deductions))
+    }
+
+
+# ─── INNOVATION 3: PREDICTIVE ETA ───
+
+@app.get("/trip/eta/{trip_id}")
+def get_predictive_eta(trip_id: int, db: Session = Depends(get_db)):
+    """Compare original promised ETA vs current predicted ETA."""
+    sync_drivers_from_locations(db)
+
+    trip = db.query(Trip).filter(Trip.id == trip_id).first()
+    if not trip:
+        return {"status": "not_found"}
+
+    driver = db.query(Driver).filter(Driver.driver_id == trip.driver_id).first()
+    if not driver or driver.latitude is None:
+        return {"status": "driver_unavailable"}
+
+    current_distance = haversine_distance(
+        driver.latitude, driver.longitude,
+        trip.dropoff_lat, trip.dropoff_lng
+    )
+
+    new_distance_km, new_duration_min = get_route_info(
+        driver.latitude, driver.longitude,
+        trip.dropoff_lat, trip.dropoff_lng
+    )
+
+    if new_duration_min is None:
+        avg_speed_kmh = 25
+        new_duration_min = round((current_distance / avg_speed_kmh) * 60, 1)
+
+    original_eta = trip.duration_min or 0
+    delay_min = round(new_duration_min - original_eta, 1)
+
+    if delay_min > 5:
+        status_label = f"⚠️ Running {delay_min} min late"
+        on_time = False
+    elif delay_min < -5:
+        status_label = f"🚀 Arriving {abs(delay_min)} min early"
+        on_time = True
+    else:
+        status_label = "✅ On time"
+        on_time = True
+
+    return {
+        "status": "ok",
+        "trip_id": trip_id,
+        "original_eta_min": original_eta,
+        "current_eta_min": round(new_duration_min, 1),
+        "delay_min": delay_min,
+        "on_time": on_time,
+        "status_label": status_label,
+        "current_distance_to_dropoff_km": round(current_distance, 2)
+    }
