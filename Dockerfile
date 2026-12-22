@@ -4,7 +4,7 @@ WORKDIR /app
 
 COPY requirements.txt .
 
-RUN pip install --no-cache-dir fastapi uvicorn sqlalchemy \
+RUN pip install --no-cache-dir fastapi uvicorn "sqlalchemy==2.0.49" \
     aiosqlite pydantic requests websockets \
     scikit-learn numpy pandas \
     psycopg2-binary redis prometheus-fastapi-instrumentator
